@@ -13,6 +13,7 @@
 
 #include "esp_hid_gap.h"
 #include "debug_config.h"
+#include "diag.h"
 
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
@@ -24,11 +25,19 @@
 static const char *TAG = "ESP_HID_GAP";
 
 #define GATT_SVR_SVC_HID_UUID 0x1812
-#define BLE_ADV_DURATION_MS 180000
+
+/* Advertise until a central connects, rather than for a fixed window.
+ * NimBLE stops advertising when the duration expires and nothing here used
+ * to restart it, so any host absence longer than the window (a laptop
+ * hibernating overnight) left the keyboard silent until a power cycle. */
+#define BLE_ADV_DURATION_MS BLE_HS_FOREVER
 
 static struct ble_hs_adv_fields fields;
+static ble_uuid16_t adv_uuid16;
 
 static bool initialized = false;
+static bool connected = false;
+static uint16_t conn_handle;
 
 esp_err_t esp_hid_ble_gap_adv_init(uint16_t appearance, const char *device_name)
 {
@@ -49,9 +58,10 @@ esp_err_t esp_hid_ble_gap_adv_init(uint16_t appearance, const char *device_name)
     fields.name_len = strlen(device_name);
     fields.name_is_complete = 1;
 
-    // Heap-allocated because fields.uuids16 must outlive this function
-    uuid16 = (ble_uuid16_t *)malloc(sizeof(ble_uuid16_t));
-    *uuid16 = (ble_uuid16_t)BLE_UUID16_INIT(GATT_SVR_SVC_HID_UUID);
+    // Static because fields.uuids16 must outlive this function; there is
+    // exactly one of these for the lifetime of the process.
+    adv_uuid16 = (ble_uuid16_t)BLE_UUID16_INIT(GATT_SVR_SVC_HID_UUID);
+    uuid16 = &adv_uuid16;
     fields.uuids16 = uuid16;
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
@@ -78,19 +88,30 @@ nimble_hid_gap_event(struct ble_gap_event *event, void *arg)
         DBG_LOGI(TAG, "connection %s; status=%d",
                 event->connect.status == 0 ? "established" : "failed",
                 event->connect.status);
-        if (event->connect.status == 0) {
+        if (event->connect.status != 0) {
+            /* The link never came up, and advertising already stopped when
+             * the attempt began. Get back on the air. */
+            esp_hid_ble_gap_adv_start();
+        } else {
+            connected = true;
+            conn_handle = event->connect.conn_handle;
             // Request power-friendly connection parameters
             struct ble_gap_upd_params params = {
                 .itvl_min = 6,              // 7.5ms (units of 1.25ms)
                 .itvl_max = 12,             // 15ms
                 .latency = 4,               // skip up to 4 events when idle (~60ms)
-                .supervision_timeout = 200, // 2s    (units of 10ms)
+                // 4s, comfortably above the (1 + latency) * itvl_max * 2 =
+                // 150ms floor. The old 2s dropped the link on brief 2.4 GHz
+                // interference that a keyboard should just ride out.
+                .supervision_timeout = 400, // 4s    (units of 10ms)
             };
             ble_gap_update_params(event->connect.conn_handle, &params);
         }
         return 0;
     case BLE_GAP_EVENT_DISCONNECT:
         DBG_LOGI(TAG, "disconnect; reason=%d", event->disconnect.reason);
+        diag_log(DIAG_DISCONNECT, event->disconnect.reason);
+        connected = false;
         return 0;
     case BLE_GAP_EVENT_CONN_UPDATE:
         DBG_LOGI(TAG, "connection updated; status=%d",
@@ -99,6 +120,13 @@ nimble_hid_gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_ADV_COMPLETE:
         DBG_LOGI(TAG, "advertise complete; reason=%d",
                 event->adv_complete.reason);
+        diag_log(DIAG_ADV_COMPLETE, event->adv_complete.reason);
+        /* Advertising stopped for a reason other than a central connecting.
+         * Nothing else restarts it, so get back on the air instead of going
+         * quiet until the next power cycle. */
+        if (!connected) {
+            esp_hid_ble_gap_adv_start();
+        }
         return 0;
     case BLE_GAP_EVENT_SUBSCRIBE:
         DBG_LOGI(TAG, "subscribe event; conn_handle=%d attr_handle=%d",
@@ -154,11 +182,24 @@ esp_err_t esp_hid_ble_gap_adv_start(void)
     adv_params.itvl_max = BLE_GAP_ADV_ITVL_MS(50);
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, adv_duration_ms,
                            &adv_params, nimble_hid_gap_event, NULL);
+    /* Logged either way: "the keyboard is not in the air" is the single most
+     * useful thing to know afterwards, and BLE_HS_EALREADY here is normal
+     * whenever two restart paths race. */
+    diag_log(DIAG_ADV_START, rc);
     if (rc != 0) {
         ESP_LOGE(TAG, "error enabling advertisement; rc=%d", rc);
         return rc;
     }
     return rc;
+}
+
+esp_err_t esp_hid_ble_gap_disconnect(void)
+{
+    if (!connected) {
+        return ESP_OK;
+    }
+    ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    return ESP_OK;
 }
 
 static esp_err_t init_low_level(uint8_t mode)

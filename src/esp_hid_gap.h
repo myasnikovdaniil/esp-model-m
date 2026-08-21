@@ -22,6 +22,9 @@ esp_err_t esp_hid_gap_init(uint8_t mode);
 esp_err_t esp_hid_ble_gap_adv_init(uint16_t appearance, const char *device_name);
 esp_err_t esp_hid_ble_gap_adv_start(void);
 
+/* Terminates the active connection, if any. No-op when disconnected. */
+esp_err_t esp_hid_ble_gap_disconnect(void);
+
 #ifdef __cplusplus
 }
 #endif
