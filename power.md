@@ -152,3 +152,30 @@ CONFIG_ESP_WIFI_ENABLED=n
 3. **Tier 1 idle sleep:** Implement idle detection + GPIO wakeup → moderate code change, biggest impact
 4. **BLE connection params:** Tune intervals after pairing → small code change
 5. **Tier 2 deep sleep:** Implement deep sleep timer + EXT1 wakeup → moderate code change, matters for long-term battery
+
+## 8. Why auto light sleep is off (and stays off)
+
+`sdkconfig.defaults` enables `CONFIG_PM_ENABLE` and `CONFIG_FREERTOS_USE_TICKLESS_IDLE`,
+but `app_main()` passes `light_sleep_enable = false`. That is deliberate, not an
+unfinished Tier 1 — the pinout rules it out.
+
+Accurate light sleep alongside a live BLE link needs a 32 kHz clock source the radio
+can trust across sleep. On the ESP32 the external 32 kHz crystal lands on **GPIO32 and
+GPIO33**, and both are wired as matrix columns (indices 6 and 7). There is nowhere to
+put the crystal, so `CONFIG_RTC_CLK_SRC_INT_RC` is the only option, and with the
+internal RC the connection interval drifts far enough to drop the link. The commented
+`CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL` line in `sdkconfig.defaults` is the other half
+of the same wall — it aborts on coexist in ESP-IDF 5.5.
+
+So the idle path is what section 4 calls Tier 1 minus the sleep: the scan task blocks
+on a semaphore with a GPIO interrupt as the wake source, DFS drops the CPU to 40 MHz,
+and BLE modem sleep does the rest. Real light sleep would need columns moved off
+GPIO32/33 first — a rewire, not a config change.
+
+Tier 2 deep sleep does work, with a caveat of its own: `ext1` accepts RTC pads only,
+and of `rows[]` just GPIO4 and GPIO2 qualify. Deep sleep therefore wakes on the keys in
+those two rows (space, B, N, Z through M, enter and the two right-hand control keys)
+and not on the rest. `arm_keypress_wakeup()` refuses to sleep rather than arm nothing,
+which is what the earlier all-pins mask silently did — `esp_sleep_enable_ext1_wakeup()`
+rejects the whole mask on the first non-RTC pin, so the chip slept with no wake source
+and only a power cycle brought it back.
